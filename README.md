@@ -1,7 +1,9 @@
-﻿# Spotlight Cam — Raspberry Pi Server
+# Spotlight Cam — Raspberry Pi
 
-> Spotlight Cam 프로젝트의 Raspberry Pi 측 서버.
-> 카메라 영상 스트리밍 및 팬·틸트 서보 모터 제어를 담당한다.
+> [Spotlight Cam](https://github.com/rhm0202/spotlight-cam)의 라즈베리파이 측 코드.
+> PC가 계산한 서보 각도를 받아 팬·틸트 카메라를 움직이고, 카메라 영상은 MediaMTX(WebRTC)로 송출한다.
+
+**팀: Anywhere Studio** · 한국기술교육대학교 졸업작품
 
 ---
 
@@ -9,9 +11,18 @@
 
 | 기능 | 설명 |
 |---|---|
-| 영상 스트리밍 | picamera2로 캡처한 프레임을 JPEG 바이너리로 PC에 실시간 전송 |
-| 모터 제어 수신 | PC(spotlight_core.py)에서 계산한 서보 절대 각도를 수신해 팬·틸트 구동 |
-| 통신 방식 | WebSocket (ws://0.0.0.0:8000) |
+| 모터 제어 | PC(`spotlight_core.py`)가 PID로 계산한 절대 각도를 WebSocket으로 받아 팬·틸트 서보 구동 |
+| 영상 송출 | MediaMTX가 카메라 영상을 WebRTC(WHEP)로 송출 (이 서버는 영상을 다루지 않음) |
+
+| 포트 | 프로세스 | 용도 |
+|---|---|---|
+| 8000 | MediaMTX | WebRTC(WHEP) 영상 |
+| 8765 | `rpi_server.py` | 서보 제어 WebSocket |
+
+```
+[Camera] → MediaMTX ──WebRTC(WHEP)──▶ PC (Electron 앱)
+[Servo]  ← PCA9685 ← rpi_server.py ◀──WebSocket── PC (spotlight_core.py)
+```
 
 ---
 
@@ -19,91 +30,65 @@
 
 | 항목 | 사양 |
 |---|---|
-| 보드 | Raspberry Pi |
+| 보드 | Raspberry Pi 4 |
 | 카메라 | Raspberry Pi Camera Module |
 | 모터 드라이버 | PCA9685 I2C 16채널 PWM 보닛 (Adafruit) |
-| 서보 채널 | Pan: CH0 / Tilt: CH1 |
+| 서보 채널 | Pan: CH0 / Tilt: CH1 (Tilt 20°~160° 제한) |
 
 ---
 
 ## 프로젝트 구조
 
 ```
-Graduation_Project_In_Raspberry_Pi/
 ├── Server/
-│   └── rpi_server.py            # WebSocket 서버 진입점
+│   └── rpi_server.py            # 제어 WebSocket 서버 진입점 (:8765)
 ├── modules/
-│   ├── camera_module.py         # picamera2 백그라운드 캡처 모듈
 │   ├── motor_module_pca9685.py  # PCA9685 기반 Pan/Tilt 서보 제어
+│   ├── camera_module.py         # picamera2 캡처 모듈 (WebRTC 전환 이전 방식, 현재 서버에서 미사용)
 │   ├── logger.py                # 공통 로거 (RotatingFileHandler)
-│   └── legacy/
-│       ├── motor_module.py      # 구버전 RPi.GPIO PWM 방식
-│       └── motor_module_pigpio.py  # 구버전 pigpio 하드웨어 PWM 방식
-├── active/
-│   └── run.sh                   # 서버 실행 스크립트
+│   └── legacy/                  # 구버전 모터 모듈 (RPi.GPIO, pigpio)
+├── active/run.sh                # 서버 실행 스크립트
 └── setup/
-    ├── install.sh               # 환경 설치 스크립트
-    └── requirements.txt         # Python 의존성 목록
+    ├── install.sh               # 가상환경 생성 + 의존성 설치
+    └── requirements.txt
 ```
 
 ---
 
-## 설치
+## 설치 및 실행
 
 ```bash
-bash setup/install.sh
+# 사전 조건: sudo raspi-config → Interface Options → I2C → Enable
+bash setup/install.sh   # 가상환경 + 패키지 설치
+bash active/run.sh      # rpi_server.py 실행
 ```
 
-Python 가상환경 생성 및 의존 패키지를 자동으로 설치한다.
-
-### 사전 조건
-
-- I2C 활성화: `sudo raspi-config` → Interface Options → I2C → Enable
-- 의존 패키지: `numpy`, `opencv-python`, `websockets`, `adafruit-circuitpython-servokit`
+영상 송출을 위해 MediaMTX를 별도로 설치하고 카메라 스트림(`cam`)을 설정해야 한다.
 
 ---
 
-## 실행
-
-```bash
-bash active/run.sh
-```
-
-가상환경을 활성화하고 `Server/rpi_server.py`를 실행한다.
-
----
-
-## 통신 프로토콜
-
-### RPi → PC (영상 전송)
-
-- 형식: Binary JPEG bytes
-- 프레임레이트: 최대 50fps
-
-### PC → RPi (모터 제어)
+## 통신 프로토콜 (PC → RPi)
 
 ```json
 { "type": "servo_angle", "pan_angle": 95.0, "tilt_angle": 88.5 }
 ```
 
-PC의 PID 연산 결과인 절대 각도를 수신해 서보를 부드럽게 이동시킨다.
+절대 각도를 받아 서보를 목표 각도까지 보간 이동시킨다. 구버전 델타 보정 명령(`{"tracking":"on","control":{...}}`)도 하위 호환으로 처리한다.
 
 ---
 
 ## 주요 모듈
 
-### `CameraModule`
-- `picamera2` 기반 1280×720 캡처
-- 백그라운드 스레드에서 지속 캡처 → asyncio 블로킹 방지
-- RGB → BGR 변환 후 최신 프레임 반환
-
 ### `PanTiltController`
 - PCA9685 I2C PWM으로 서보 2축 제어
-- 각 축 전용 워커 스레드가 목표 각도까지 보간 이동 (STEP_SIZE: 3°/스텝)
-- `handle_command()` 로 JSON 명령 파싱 및 모터 구동
+- 축별 워커 스레드가 목표 각도까지 보간 이동 (3°/스텝) → 카메라 움직임을 부드럽게
+- `handle_command()`로 JSON 명령 파싱 및 구동
+
+### 서보 제어 방식 변천
+RPi.GPIO 소프트 PWM → pigpio 하드웨어 PWM → **PCA9685 I2C PWM** (지터 개선). 이전 구현은 `modules/legacy/`에 보관.
 
 ---
 
 ## 관련 레포지토리
 
-- PC 서버 (spotlight_core.py): [Graduation_Project](https://github.com/rhm0202/Graduation_Project)
+- PC 앱 / 제어 서버: [spotlight-cam](https://github.com/rhm0202/spotlight-cam)
